@@ -1,0 +1,13 @@
+{
+  "n_train_total": 48000,
+  "n_train_inliers": 47323,
+  "n_val_predictions": 12000,
+  "val_pred_min": 196.61,
+  "val_pred_median": 2070.1549999999997,
+  "val_pred_mean": 2390.5640974999997,
+  "val_pred_max": 7075.2,
+  "dec_pred_min": 832.18,
+  "dec_pred_median": 851.37,
+  "dec_pred_mean": 852.0674193548388,
+  "dec_pred_max": 880.5
+}
