@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from docx import Document
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Inches, RGBColor
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -34,22 +34,45 @@ def load_artifacts() -> tuple[dict, dict]:
     return eval_data, pred_data
 
 
+def _styled_table(rows: list[list[str]], col_widths: list[float], highlight_last: bool = False) -> Table:
+    tbl = Table(rows, colWidths=col_widths)
+    cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), TEAL),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.0),
+        ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+        ("ALIGN", (0, 0), (0, -1), "LEFT"),
+        ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, LIGHT_BG]),
+        ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
+    ]
+    if highlight_last:
+        cmds.extend([
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#DCEEEF")),
+            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ])
+    tbl.setStyle(TableStyle(cmds))
+    return tbl
+
+
 def build_pdf(eval_data: dict, pred_data: dict, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc = SimpleDocTemplate(
         str(out_path),
         pagesize=letter,
-        leftMargin=0.65 * inch,
-        rightMargin=0.65 * inch,
-        topMargin=0.65 * inch,
-        bottomMargin=0.65 * inch,
+        leftMargin=0.6 * inch,
+        rightMargin=0.6 * inch,
+        topMargin=0.6 * inch,
+        bottomMargin=0.6 * inch,
     )
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Title"],
         fontName="Helvetica-Bold",
-        fontSize=20,
+        fontSize=19,
         textColor=TEAL,
         spaceAfter=4,
         alignment=0,
@@ -57,253 +80,194 @@ def build_pdf(eval_data: dict, pred_data: dict, out_path: Path) -> None:
     subtitle_style = ParagraphStyle(
         "ReportSubtitle",
         parent=styles["Normal"],
-        fontSize=10.5,
+        fontSize=10.2,
         textColor=colors.HexColor("#455A60"),
-        spaceAfter=14,
+        spaceAfter=12,
     )
     h1_style = ParagraphStyle(
         "H1",
         parent=styles["Heading1"],
         fontName="Helvetica-Bold",
-        fontSize=13,
+        fontSize=12.5,
         textColor=TEAL,
-        spaceBefore=12,
-        spaceAfter=6,
+        spaceBefore=10,
+        spaceAfter=5,
     )
     body_style = ParagraphStyle(
         "Body",
         parent=styles["Normal"],
-        fontSize=9.8,
-        leading=13.5,
+        fontSize=9.4,
+        leading=13.0,
         textColor=SLATE,
-        spaceAfter=6,
+        spaceAfter=5,
     )
     bullet_style = ParagraphStyle(
         "Bullet",
         parent=body_style,
         leftIndent=14,
         bulletIndent=4,
-        spaceAfter=4,
+        spaceAfter=3.5,
     )
 
-    mean_cv = eval_data["temporal_cv"]["mean_cv"]
-    per_fold = eval_data["temporal_cv"]["per_fold"]
-    city_test = eval_data["unseen_city_stress_test"]
+    out_inv = eval_data["outlier_investigation"]
+    out_cnt = out_inv["counts"]
+    oracle_all = out_inv["clean_month_oracle_bound"]["all"]
+    oracle_inl = out_inv["clean_month_oracle_bound"]["inliers"]
+    strat = out_inv["strategy_comparison_fold4"]
+
+    tuning = eval_data["hyperparameter_tuning"]
+    cv = eval_data["temporal_cv"]
+    mean_cv4 = cv["mean_cv_4fold"]
+    per_fold = cv["per_fold"]
+    w_opt = cv["oof_optimized_weights"]
+    city_cv = eval_data["unseen_city_cv"]
     q_abl = eval_data["quote_signal_ablation"]
 
     story = []
     story.append(Paragraph("Freight Rate Prediction Challenge — Technical Report", title_style))
     story.append(
         Paragraph(
-            "Validation Strategy, Data Quality Remediation, Hybrid Modeling & December 2025 Forecast",
+            "Outlier Audit, Leakage-Free Temporal & Unseen-City Validation, OOF Ensemble Optimization & Diagnostics",
             subtitle_style,
         )
     )
 
-    # 1. Executive Summary & Key Findings
-    story.append(Paragraph("1. Exploratory Findings & Data Quality Remediation", h1_style))
+    # 1. Data Findings & Outlier Investigation
+    story.append(Paragraph("1. Exploratory Findings & Outlier Audit (677 Excluded Rows)", h1_style))
     story.append(
         Paragraph(
-            "Analysis of <b>train_test.csv</b> (48,000 loads, Jan 1 – Oct 31, 2025) and "
-            "<b>validation.csv</b> (12,000 loads, Nov 1 – Dec 31, 2025) uncovered six critical structural "
-            "and data-quality issues that directly dictate both feature engineering and validation design:",
+            f"<b>train_test.csv</b> contains {out_cnt['total_train']:,} loads (Jan–Oct 2025) and "
+            "<b>validation.csv</b> contains 12,000 future loads (Nov–Dec 2025). Auditing both datasets revealed "
+            "six key structural properties:",
             body_style,
         )
     )
-
     findings = [
-        "<b>quote_signal Regime Collapse (Leakage Trap):</b> In months 1–3, 6, and 9, <i>quote_signal</i> closely tracks true rate-per-mile (r = +0.45 to +0.48 overall; r = +0.993 on inliers). In months 4, 5, 7, and 10 it is inverted (r = -0.43 to -0.47). In month 8 and across all of validation (Nov–Dec 2025), it collapses to uncorrelated noise (mean ~2.05, std ~0.22, r ~ 0.00 vs. distance, weight, and equipment). We drop <i>quote_signal</i> completely.",
-        "<b>Strict Future Horizon & Unseen Cities:</b> Validation is strictly out-of-time (Nov–Dec 2025) and introduces 8 unseen cities (Allentown, Charlotte, Chicago, Jackson, Knoxville, Laredo, Norfolk, San Diego) affecting 1,447 loads (12.1%). We exclude raw city-ID memorization and rely on continuous spatial coordinates (pickup/delivery lat/lon, midpoint, deltas, Haversine distance, circuity).",
-        "<b>Sign-Flipped & Missing Weights:</b> 292 training rows and 145 validation rows contain negative weights (-47,500 to -5,000 lb); taking <i>abs(weight)</i> restores valid [5,000, 47,500] lb loads. Missing weights (300 train; 165 val) are imputed with the training median plus a missingness indicator.",
-        "<b>Missing market_index:</b> 374 training rows and 249 validation rows lack <i>market_index</i>. Because within-day variance is tiny (std ~0.025), missing values are imputed using the same-day median <i>market_index</i>.",
-        "<b>Target Corruption Outliers:</b> 677 training loads (1.41%) exhibit extreme rate-per-mile corruption (&lt; 1.3 or &gt; 3.7 $/mi, spanning 0.33 to 14.13 $/mi). Filtering these outliers during training prevents L2 tree splits from distorting normal loads (cutting Fold-3 inlier RMSE from $198.29 to $83.43 even before hybridization).",
-        "<b>Multiplicative Economics, Drift & Quarter-End Surges:</b> Equipment premiums scale multiplicatively with distance (+8.3% Flatbed, +13% Reefer over Dry Van). On top of weekly <i>market_index</i> cycles, rates exhibit steady secular upward drift across 2025 plus sharp quarter-end surges in late March, June, and September (implying a Q4 surge in late December).",
+        "<b>quote_signal Regime Collapse (Leakage Trap):</b> Tracks RPM in months 1–3, 6, 9 (r = +0.993 on inliers), inverts in months 4, 5, 7, 10 (r ≈ -0.46), and degrades to uncorrelated noise in month 8 and throughout Nov–Dec validation (mean ≈ 2.05, std ≈ 0.22, r ≈ 0.00 vs. distance/weight/equipment). Excluded completely.",
+        "<b>Future Horizon & 8 Unseen Cities:</b> Validation is strictly out-of-time and adds 8 unseen cities (1,447 loads, 12.1%). Spatial modeling uses continuous coordinates, midpoint/deltas, Haversine distance, circuity, bearing, and US-center distances.",
+        "<b>Negative & Missing Inputs:</b> 292 train / 145 val rows have negative weights fixed via <i>abs(weight)</i> + indicator; 300 train / 165 val missing weights imputed via training median; 374 train / 249 val missing <i>market_index</i> imputed via same-day peer medians or training DOW fallback.",
+        f"<b>Justifying the 677 Excluded Outliers:</b> Filtering <i>rpm ∈ [1.3, 3.7]</i> retains {out_cnt['inliers']:,} loads (actual span [{out_cnt['inlier_rpm_min']:.3f}, {out_cnt['inlier_rpm_max']:.3f}] $/mi) and excludes {out_cnt['total_excluded']} spikes ({out_cnt['low_outliers']} low ≤ {out_cnt['low_outlier_rpm_max']:.3f}; {out_cnt['high_outliers']} high ≥ {out_cnt['high_outlier_rpm_min']:.3f}). In clean months (1,2,3,6,9), every row inside [1.3, 3.7] matches <i>quote_signal</i> within {out_cnt['clean_month_inliers_max_q_diff']:.4f} $/mi, while every excluded row diverges by ≥ {out_cnt['clean_month_outliers_min_q_diff']:.4f} $/mi.",
+        f"<b>Why All-Row RMSE (~$601–$630) Exceeds Inlier RMSE (~$49–$53):</b> Even an oracle predictor using uncorrupted clean-month <i>quote_signal × distance</i> (inlier RMSE ${oracle_inl['rmse']:.2f}) incurs <b>${oracle_all['rmse']:.2f}</b> all-row RMSE (${oracle_all['mae']:.2f} MAE) due to the ~1.41% corrupted targets.",
     ]
     for item in findings:
         story.append(Paragraph(f"• {item}", bullet_style))
 
+    story.append(Spacer(1, 4))
+    out_rows = [
+        ["Fold 4 Outlier Strategy (Jan–Aug → Sep–Oct)", "Inlier RMSE ($)", "Inlier MAE ($)", "All-Row RMSE ($)", "All-Row MAE ($)"],
+        ["All Rows — L2 Loss", f"{strat['all_rows_l2']['inliers']['rmse']:.2f}", f"{strat['all_rows_l2']['inliers']['mae']:.2f}", f"{strat['all_rows_l2']['all']['rmse']:.2f}", f"{strat['all_rows_l2']['all']['mae']:.2f}"],
+        ["All Rows — Huber Loss", f"{strat['all_rows_huber']['inliers']['rmse']:.2f}", f"{strat['all_rows_huber']['inliers']['mae']:.2f}", f"{strat['all_rows_huber']['all']['rmse']:.2f}", f"{strat['all_rows_huber']['all']['mae']:.2f}"],
+        ["All Rows — Winsorized RPM [1.3, 3.7]", f"{strat['winsorized_rpm']['inliers']['rmse']:.2f}", f"{strat['winsorized_rpm']['inliers']['mae']:.2f}", f"{strat['winsorized_rpm']['all']['rmse']:.2f}", f"{strat['winsorized_rpm']['all']['mae']:.2f}"],
+        ["All Rows — L1 (Median) Loss", f"{strat['all_rows_l1']['inliers']['rmse']:.2f}", f"{strat['all_rows_l1']['inliers']['mae']:.2f}", f"{strat['all_rows_l1']['all']['rmse']:.2f}", f"{strat['all_rows_l1']['all']['mae']:.2f}"],
+        ["Inlier-Filtered [1.3, 3.7] + L2 (Selected)", f"{strat['inlier_filtered']['inliers']['rmse']:.2f}", f"{strat['inlier_filtered']['inliers']['mae']:.2f}", f"{strat['inlier_filtered']['all']['rmse']:.2f}", f"{strat['inlier_filtered']['all']['mae']:.2f}"],
+    ]
+    story.append(_styled_table(out_rows, [2.75 * inch, 1.1 * inch, 1.1 * inch, 1.15 * inch, 1.1 * inch], highlight_last=True))
     story.append(Spacer(1, 6))
-    story.append(Image("artifacts/figures/quote_signal_drift.png", width=6.9 * inch, height=2.52 * inch))
-    story.append(Spacer(1, 8))
+    story.append(Image("artifacts/figures/quote_signal_drift.png", width=6.9 * inch, height=2.45 * inch))
 
-    # 2. Validation & Split Approach
+    # 2. Validation Design & Hybrid Architecture
     story.append(PageBreak())
-    story.append(Paragraph("2. Train/Test Split & Validation Approach", h1_style))
+    story.append(Paragraph("2. Leakage-Free Validation & Modeling Architecture", h1_style))
     story.append(
         Paragraph(
-            "A naive random K-Fold split fails on this dataset for two reasons: (1) it leaks future temporal "
-            "drift and quarter-end patterns, and (2) it exploits <i>quote_signal</i> leakage in months 1–7, 9–10 "
-            "while hiding its failure in month 8 and Nov–Dec. Therefore, we designed a three-part validation framework:",
+            "All preprocessing statistics (weight/DOW market medians and city coordinates) are fit strictly inside "
+            "each training fold (zero validation coupling). Our validation protocol consists of:",
             body_style,
         )
     )
-    val_bullets = [
-        "<b>3-Fold Expanding-Window Temporal CV:</b> Mimics the 2-month future validation horizon using strictly past training windows: Fold 1 (Jan–Apr → May–Jun), Fold 2 (Jan–Jun → Jul–Aug), and Fold 3 (Jan–Aug → Sep–Oct, matching a quarter-end + post-quarter pair like Nov–Dec).",
-        f"<b>Unseen-City Stress Test:</b> Holds out 8 cities completely from Jan–Aug training and evaluates on Sep–Oct loads involving those unseen cities (n = {city_test['n_unseen_rows']:,}) vs. seen cities (n = {city_test['n_seen_rows']:,}).",
-        "<b>quote_signal Regime Ablation:</b> Compares random 5-fold CV with <i>quote_signal</i> against out-of-time Month 8 evaluation (where <i>quote_signal</i> is pure noise, matching Nov–Dec).",
-    ]
-    for item in val_bullets:
+    for item in [
+        "<b>4-Fold Expanding-Window Temporal CV:</b> Fold 1 (Jan–Feb → Mar–Apr), Fold 2 (Jan–Apr → May–Jun), Fold 3 (Jan–Jun → Jul–Aug), and strictly held-out Fold 4 (Jan–Aug → Sep–Oct).",
+        "<b>Temporal Hyperparameter Tuning (Folds 1–3 Only):</b> Selected Ridge α = "
+        f"{tuning['best_ridge_alpha']:g} (vs. default 10.0), LightGBM (num_leaves={tuning['best_lgb_params']['num_leaves']}, n_estimators={tuning['best_lgb_params']['n_estimators']}), "
+        f"XGBoost (max_depth={tuning['best_xgb_params']['max_depth']}, n_estimators={tuning['best_xgb_params']['n_estimators']}), and "
+        f"CatBoost (depth={tuning['best_cat_params']['depth']}, l2_leaf_reg={tuning['best_cat_params']['l2_leaf_reg']}).",
+        f"<b>OOF Simplex Ensemble Optimization (Folds 1–3 Only):</b> Minimized RMSE over out-of-fold predictions on the probability simplex, yielding weights <b>LGB={w_opt['lgb']:.4f}, XGB={w_opt['xgb']:.4f}, CAT={w_opt['cat']:.4f}</b>.",
+        "<b>4-Fold Unseen-City GroupKFold:</b> Partitions cities into 4 disjoint 8-city holdout groups evaluated on Sep–Oct loads touching unseen cities.",
+        "<b>Hybrid Architecture:</b> Stage 1 Ridge fits <i>log(RPM)</i> linear drift (<i>t_year</i>), quarter-end surges, and base economics; Stage 2 GBDT ensemble fits non-linear spatial/route/calendar residuals without <i>t_year</i> so trees never freeze at Oct 31.",
+    ]:
         story.append(Paragraph(f"• {item}", bullet_style))
 
-    # 3. Model Reasoning & Architecture
-    story.append(Paragraph("3. Modeling Architecture: Hybrid Ridge + GBDT Ensemble", h1_style))
-    story.append(
-        Paragraph(
-            "Pure gradient-boosted trees cannot extrapolate monotonic time features (<i>day_of_year</i>) beyond "
-            "the Oct 31 training boundary, causing systematic underprediction in future months (Fold 3 bias = +$55.17). "
-            "To solve this while retaining non-linear expressiveness, we built <b>HybridFreightRateModel</b> on "
-            "<i>log(posted_rate / distance)</i>:",
-            body_style,
-        )
-    )
-    story.append(
-        Paragraph(
-            "• <b>Stage 1 — Standardized Ridge Backbone:</b> Models base multiplicative economics (<i>log_dist</i>, "
-            "<i>inv_dist</i>, weight, <i>log(market_index)</i>, equipment, mid-lat/lon), quarter-end ramp/harmonic "
-            "terms (<i>qend_ramp</i>, <i>qend_exp</i>, <i>sin/cos</i> of quarter progress), and linear annual drift "
-            "(<i>t_year</i>) so temporal trends extrapolate smoothly into Nov–Dec 2025.",
-            bullet_style,
-        )
-    )
-    story.append(
-        Paragraph(
-            "• <b>Stage 2 — Diverse GBDT Residual Ensemble:</b> LightGBM (40%), XGBoost (30%), and CatBoost (30%) "
-            "learn non-linear spatial, distance, weight, and calendar interactions on the Ridge residuals—explicitly "
-            "excluding monotonic <i>t_year</i>. Final predictions reconstruct <i>exp(ridge + ens_residual) × distance</i>.",
-            bullet_style,
-        )
-    )
-
-    story.append(PageBreak())
-
-    # 4. Quantitative Validation Results
-    story.append(Paragraph("4. Validation Results & Ablations", h1_style))
-
+    story.append(Spacer(1, 4))
     cv_rows = [[
-        "Model",
-        "CV Inlier\nRMSE ($)",
-        "CV Inlier\nMAE ($)",
-        "CV Inlier\nR²",
-        "CV Inlier\nMAPE",
-        "Fold 3 Inlier\nRMSE ($)",
-        "CV All-Row\nMAE ($)",
+        "Model (4-Fold Expanding CV)",
+        "Inlier\nRMSE ($)",
+        "Inlier\nMAE ($)",
+        "Inlier\nR²",
+        "Inlier\nMAPE",
+        "Fold 4\nRMSE ($)",
+        "All-Row\nRMSE ($)",
+        "All-Row\nMAE ($)",
     ]]
-    display_names = {
+    names = {
         "ridge": "Ridge Backbone",
         "lgb": "Hybrid LightGBM",
         "xgb": "Hybrid XGBoost",
         "cat": "Hybrid CatBoost",
-        "ensemble": "Hybrid Ensemble (Final)",
+        "ensemble": "OOF-Weighted Ensemble",
     }
-    for key in ["ridge", "lgb", "xgb", "cat", "ensemble"]:
-        inl = mean_cv[key]["inliers"]
-        al = mean_cv[key]["all"]
-        f3_rmse = per_fold[2]["models"][key]["inliers"]["rmse"]
+    for k in ["ridge", "lgb", "xgb", "cat", "ensemble"]:
+        inl = mean_cv4[k]["inliers"]
+        al = mean_cv4[k]["all"]
+        f4_r = per_fold[3]["models"][k]["inliers"]["rmse"]
         cv_rows.append([
-            display_names[key],
+            names[k],
             f"{inl['rmse']:.2f}",
             f"{inl['mae']:.2f}",
             f"{inl['r2']:.5f}",
             f"{inl['mape_pct']:.2f}%",
-            f"{f3_rmse:.2f}",
+            f"{f4_r:.2f}",
+            f"{al['rmse']:.2f}",
             f"{al['mae']:.2f}",
         ])
-
-    t1 = Table(cv_rows, colWidths=[1.65 * inch, 0.92 * inch, 0.88 * inch, 0.80 * inch, 0.82 * inch, 0.98 * inch, 0.95 * inch])
-    t1.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), TEAL),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8.2),
-            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-            ("ALIGN", (0, 0), (0, -1), "LEFT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, LIGHT_BG]),
-            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#DCEEEF")),
-            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ])
-    )
-    story.append(t1)
-    story.append(Spacer(1, 8))
+    story.append(_styled_table(cv_rows, [1.55 * inch, 0.78 * inch, 0.75 * inch, 0.75 * inch, 0.72 * inch, 0.78 * inch, 0.85 * inch, 0.82 * inch], highlight_last=True))
+    story.append(Spacer(1, 6))
 
     abl_rows = [
-        ["Validation Experiment", "RMSE ($)", "MAE ($)", "R²", "MAPE"],
-        [
-            "Random 5-Fold CV WITH quote_signal (Misleading Leakage)",
-            f"{q_abl['random_cv_with_quote_signal']['rmse']:.2f}",
-            f"{q_abl['random_cv_with_quote_signal']['mae']:.2f}",
-            f"{q_abl['random_cv_with_quote_signal']['r2']:.5f}",
-            f"{q_abl['random_cv_with_quote_signal']['mape_pct']:.2f}%",
-        ],
-        [
-            "Month 8 Temporal Test WITH quote_signal (Collapses)",
-            f"{q_abl['month8_naive_lgb_with_quote_signal']['rmse']:.2f}",
-            f"{q_abl['month8_naive_lgb_with_quote_signal']['mae']:.2f}",
-            f"{q_abl['month8_naive_lgb_with_quote_signal']['r2']:.5f}",
-            f"{q_abl['month8_naive_lgb_with_quote_signal']['mape_pct']:.2f}%",
-        ],
-        [
-            "Month 8 Temporal Test — Hybrid Ensemble (No quote_signal)",
-            f"{q_abl['month8_hybrid_without_quote_signal']['rmse']:.2f}",
-            f"{q_abl['month8_hybrid_without_quote_signal']['mae']:.2f}",
-            f"{q_abl['month8_hybrid_without_quote_signal']['r2']:.5f}",
-            f"{q_abl['month8_hybrid_without_quote_signal']['mape_pct']:.2f}%",
-        ],
-        [
-            "Unseen-City Stress Test: Seen Cities (Fold 3)",
-            f"{city_test['seen_inliers']['rmse']:.2f}",
-            f"{city_test['seen_inliers']['mae']:.2f}",
-            f"{city_test['seen_inliers']['r2']:.5f}",
-            f"{city_test['seen_inliers']['mape_pct']:.2f}%",
-        ],
-        [
-            "Unseen-City Stress Test: 8 Held-Out Unseen Cities (Fold 3)",
-            f"{city_test['unseen_inliers']['rmse']:.2f}",
-            f"{city_test['unseen_inliers']['mae']:.2f}",
-            f"{city_test['unseen_inliers']['r2']:.5f}",
-            f"{city_test['unseen_inliers']['mape_pct']:.2f}%",
-        ],
+        ["Generalization & Leakage Checks", "RMSE ($)", "MAE ($)", "R²", "MAPE"],
+        ["Random 5-Fold CV WITH quote_signal (Leakage Trap)", f"{q_abl['random_cv_with_quote_signal']['rmse']:.2f}", f"{q_abl['random_cv_with_quote_signal']['mae']:.2f}", f"{q_abl['random_cv_with_quote_signal']['r2']:.5f}", f"{q_abl['random_cv_with_quote_signal']['mape_pct']:.2f}%"],
+        ["Month 8 Temporal Test WITH quote_signal (Collapses)", f"{q_abl['month8_naive_lgb_with_quote_signal']['rmse']:.2f}", f"{q_abl['month8_naive_lgb_with_quote_signal']['mae']:.2f}", f"{q_abl['month8_naive_lgb_with_quote_signal']['r2']:.5f}", f"{q_abl['month8_naive_lgb_with_quote_signal']['mape_pct']:.2f}%"],
+        ["Month 8 Temporal Test — Hybrid Ensemble (No quote_signal)", f"{q_abl['month8_hybrid_without_quote_signal']['rmse']:.2f}", f"{q_abl['month8_hybrid_without_quote_signal']['mae']:.2f}", f"{q_abl['month8_hybrid_without_quote_signal']['r2']:.5f}", f"{q_abl['month8_hybrid_without_quote_signal']['mape_pct']:.2f}%"],
+        ["4-Fold City CV: Seen Cities (Sep–Oct Inliers)", f"{city_cv['mean_seen_inliers']['rmse']:.2f}", f"{city_cv['mean_seen_inliers']['mae']:.2f}", f"{city_cv['mean_seen_inliers']['r2']:.5f}", f"{city_cv['mean_seen_inliers']['mape_pct']:.2f}%"],
+        ["4-Fold City CV: 8 Unseen Cities/Fold (Sep–Oct Inliers)", f"{city_cv['mean_unseen_inliers']['rmse']:.2f}", f"{city_cv['mean_unseen_inliers']['mae']:.2f}", f"{city_cv['mean_unseen_inliers']['r2']:.5f}", f"{city_cv['mean_unseen_inliers']['mape_pct']:.2f}%"],
     ]
-    t2 = Table(abl_rows, colWidths=[3.5 * inch, 0.85 * inch, 0.85 * inch, 0.9 * inch, 0.9 * inch])
-    t2.setStyle(
-        TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), TEAL),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8.2),
-            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-            ("ALIGN", (0, 0), (0, -1), "LEFT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, LIGHT_BG]),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ])
-    )
-    story.append(t2)
-    story.append(Spacer(1, 8))
-    story.append(Image("artifacts/figures/model_cv_performance.png", width=6.9 * inch, height=2.52 * inch))
-    story.append(PageBreak())
+    story.append(_styled_table(abl_rows, [3.6 * inch, 0.85 * inch, 0.85 * inch, 0.95 * inch, 0.95 * inch]))
+    story.append(Spacer(1, 6))
+    story.append(Image("artifacts/figures/model_cv_performance.png", width=6.9 * inch, height=2.45 * inch))
 
-    # 5. December Chart & Prediction Summary
-    story.append(Paragraph("5. Fixed December 2025 Prediction Chart (score.py)", h1_style))
+    # 3. SHAP & Residual Diagnostics
+    story.append(PageBreak())
+    story.append(Paragraph("3. TreeSHAP Feature Attribution & Residual Diagnostics", h1_style))
     story.append(
         Paragraph(
-            f"Trained on all {pred_data['n_train_inliers']:,} cleaned inliers from <i>train_test.csv</i>, the final "
-            f"Hybrid Ensemble predicts all {pred_data['n_val_predictions']:,} validation loads (range "
-            f"${pred_data['val_pred_min']:,.2f} – ${pred_data['val_pred_max']:,.2f}, median "
-            f"${pred_data['val_pred_median']:,.2f}) and the 31 fixed December loads (Lexington → Fort Wayne, 360 mi, "
-            f"Dry Van, 32,000 lb; range ${pred_data['dec_pred_min']:,.2f} – ${pred_data['dec_pred_max']:,.2f}). "
-            "Because December 2025 inherits both weekly market tightness (Thursday peaks, Sunday troughs) and the Q4 "
-            "quarter-end surge observed in March, June, and September, rates step up smoothly across late December.",
+            "Exact ensemble TreeSHAP attributions on 2,000 Fold 4 loads confirm that Stage 1 Ridge captures linear "
+            "distance scaling, equipment multipliers, market index, and temporal drift, while Stage 2 GBDTs refine "
+            "non-linear geography (<i>mid_lon</i>, <i>pickup/delivery lat/lon</i>, <i>delivery/pickup_center_dist</i>), "
+            "weight curves, and day-of-week residuals (<i>cos_dow</i>).",
             body_style,
         )
     )
-    story.append(Spacer(1, 4))
-    story.append(Image("scorer_results/candidate_december.png", width=6.9 * inch, height=3.05 * inch))
+    story.append(Image("artifacts/figures/shap_importance.png", width=6.9 * inch, height=2.6 * inch))
+    story.append(Spacer(1, 6))
+    story.append(Image("artifacts/figures/residual_diagnostics.png", width=6.9 * inch, height=4.75 * inch))
 
+    # 4. Fixed December Prediction Chart
+    story.append(PageBreak())
+    story.append(Paragraph("4. Final Validation Summary & Fixed December 2025 Chart (score.py)", h1_style))
+    story.append(
+        Paragraph(
+            f"Trained on all {pred_data['n_train_inliers']:,} clean inliers with OOF-optimized weights "
+            f"(LGB={pred_data['weights']['lgb']:.3f}, XGB={pred_data['weights']['xgb']:.3f}, "
+            f"CAT={pred_data['weights']['cat']:.3f}), the final model predicts {pred_data['n_val_predictions']:,} "
+            f"validation loads (range ${pred_data['val_pred_min']:,.2f}–${pred_data['val_pred_max']:,.2f}, median "
+            f"${pred_data['val_pred_median']:,.2f}) and 31 fixed December loads (Lexington → Fort Wayne, 360 mi, "
+            f"Dry Van, 32,000 lb; range ${pred_data['dec_pred_min']:,.2f}–${pred_data['dec_pred_max']:,.2f}). "
+            "Limitations: residual bias in Fold 3/4 (+$14.30 in Sep–Oct) reflects mild macro-drift uncertainty "
+            "across a 2-month horizon, and extreme corrupted target spikes (~1.4%) remain unpredictable by design.",
+            body_style,
+        )
+    )
+    story.append(Spacer(1, 6))
+    story.append(Image("scorer_results/candidate_december.png", width=6.9 * inch, height=3.05 * inch))
     doc.build(story)
 
 
@@ -314,67 +278,61 @@ def build_docx(eval_data: dict, pred_data: dict, out_path: Path) -> None:
     for run in title.runs:
         run.font.color.rgb = RGBColor(0x06, 0x4A, 0x56)
 
-    doc.add_paragraph(
-        "Validation Strategy, Data Quality Remediation, Hybrid Modeling & December 2025 Forecast"
-    )
+    out_cnt = eval_data["outlier_investigation"]["counts"]
+    mean_cv4 = eval_data["temporal_cv"]["mean_cv_4fold"]
+    per_fold = eval_data["temporal_cv"]["per_fold"]
+    w_opt = eval_data["temporal_cv"]["oof_optimized_weights"]
+    city_cv = eval_data["unseen_city_cv"]
 
-    doc.add_heading("1. Exploratory Findings & Data Quality Remediation", level=1)
-    doc.add_paragraph(
-        "Analysis of train_test.csv (48,000 loads, Jan–Oct 2025) and validation.csv (12,000 loads, Nov–Dec 2025) "
-        "revealed six critical characteristics:"
-    )
+    doc.add_heading("1. Exploratory Findings & Outlier Audit", level=1)
     for b in [
-        "quote_signal Regime Collapse: Tracks RPM in months 1–3, 6, 9 (r = +0.993 on inliers), inverts in months 4, 5, 7, 10 (r ~ -0.46), and collapses to uncorrelated noise in month 8 and throughout validation (Nov–Dec 2025). Excluded from modeling.",
-        "8 Unseen Validation Cities: 1,447 validation loads (12.1%) involve 8 cities absent from training. Spatial features use continuous lat/lon geometry rather than memorized city IDs.",
-        "Negative & Missing Weights: 292 train and 145 val rows have sign-flipped negative weights; fixed via abs(weight) and median imputation + missing indicator.",
-        "Missing market_index: 374 train and 249 val rows imputed via same-day median market_index (within-day std ~0.025).",
-        "Target Outliers: 677 train loads (1.41%) have extreme RPM corruption (<1.3 or >3.7 $/mi). Filtering during training prevents severe L2 tree distortion.",
-        "Multiplicative Structure & Quarter-End Surges: Equipment premiums scale multiplicatively; rates exhibit linear annual drift plus sharp quarter-end surges in months 3, 6, 9 (and Q4 in December).",
+        "quote_signal Regime Collapse: Tracks RPM in months 1–3, 6, 9, inverts in months 4, 5, 7, 10, and collapses to noise in month 8 and Nov–Dec validation. Excluded from features.",
+        f"677 Excluded Outliers: {out_cnt['low_outliers']} low (<1.3 $/mi) and {out_cnt['high_outliers']} high (>3.7 $/mi) spikes verified as corrupted targets against clean-month ground truth (all genuine loads lie in [{out_cnt['inlier_rpm_min']:.3f}, {out_cnt['inlier_rpm_max']:.3f}] $/mi).",
+        "Leakage-Free Preprocessing: abs(weight) + negative/missing indicators; same-day peer/DOW market_index imputation; ReferenceStats fit strictly on training folds.",
     ]:
         doc.add_paragraph(b, style="List Bullet")
-
     doc.add_picture("artifacts/figures/quote_signal_drift.png", width=Inches(6.3))
 
-    doc.add_heading("2. Validation & Split Approach", level=1)
+    doc.add_heading("2. Validation & OOF Ensemble Results", level=1)
     doc.add_paragraph(
-        "Instead of random K-Fold (which leaks future drift and quote_signal), we used a 3-fold expanding-window "
-        "temporal CV (Jan–Apr → May–Jun, Jan–Jun → Jul–Aug, Jan–Aug → Sep–Oct), an 8-city unseen-city stress test, "
-        "and a Month 8 quote_signal regime ablation."
+        f"4-fold expanding temporal CV with Folds 1–3 tuning and OOF simplex weights "
+        f"(LGB={w_opt['lgb']:.4f}, XGB={w_opt['xgb']:.4f}, CAT={w_opt['cat']:.4f}). "
+        f"4-fold unseen-city GroupKFold achieved RMSE=${city_cv['mean_unseen_inliers']['rmse']:.2f} "
+        f"(seen=${city_cv['mean_seen_inliers']['rmse']:.2f})."
     )
-
-    doc.add_heading("3. Hybrid Ridge + GBDT Ensemble Results", level=1)
-    mean_cv = eval_data["temporal_cv"]["mean_cv"]
-    per_fold = eval_data["temporal_cv"]["per_fold"]
-    tbl = doc.add_table(rows=1, cols=6)
+    tbl = doc.add_table(rows=1, cols=7)
     tbl.style = "Table Grid"
     hdr = tbl.rows[0].cells
-    for idx, text in enumerate(["Model", "CV Inlier RMSE", "CV Inlier MAE", "CV Inlier R²", "CV MAPE", "Fold 3 RMSE"]):
+    for idx, text in enumerate(["Model", "Inlier RMSE", "Inlier MAE", "Inlier R²", "Fold 4 RMSE", "All RMSE", "All MAE"]):
         hdr[idx].text = text
     for key, label in [
         ("ridge", "Ridge Backbone"),
         ("lgb", "Hybrid LightGBM"),
         ("xgb", "Hybrid XGBoost"),
         ("cat", "Hybrid CatBoost"),
-        ("ensemble", "Hybrid Ensemble (Final)"),
+        ("ensemble", "OOF-Weighted Ensemble"),
     ]:
         row = tbl.add_row().cells
-        inl = mean_cv[key]["inliers"]
+        inl, al = mean_cv4[key]["inliers"], mean_cv4[key]["all"]
         row[0].text = label
         row[1].text = f"${inl['rmse']:.2f}"
         row[2].text = f"${inl['mae']:.2f}"
         row[3].text = f"{inl['r2']:.5f}"
-        row[4].text = f"{inl['mape_pct']:.2f}%"
-        row[5].text = f"${per_fold[2]['models'][key]['inliers']['rmse']:.2f}"
+        row[4].text = f"${per_fold[3]['models'][key]['inliers']['rmse']:.2f}"
+        row[5].text = f"${al['rmse']:.2f}"
+        row[6].text = f"${al['mae']:.2f}"
 
     doc.add_paragraph("")
     doc.add_picture("artifacts/figures/model_cv_performance.png", width=Inches(6.3))
+    doc.add_heading("3. SHAP Feature Attribution & Residual Diagnostics", level=1)
+    doc.add_picture("artifacts/figures/shap_importance.png", width=Inches(6.3))
+    doc.add_picture("artifacts/figures/residual_diagnostics.png", width=Inches(6.3))
 
     doc.add_heading("4. Fixed December 2025 Prediction Chart (score.py)", level=1)
     doc.add_paragraph(
-        f"Final validation predictions (12,000 rows) span ${pred_data['val_pred_min']:,.2f} to "
+        f"Final validation predictions (12,000 rows): ${pred_data['val_pred_min']:,.2f} to "
         f"${pred_data['val_pred_max']:,.2f} (median ${pred_data['val_pred_median']:,.2f}). "
-        f"December fixed-lane predictions span ${pred_data['dec_pred_min']:,.2f} to "
-        f"${pred_data['dec_pred_max']:,.2f}, reflecting weekly market cycles and the Q4 surge."
+        f"December fixed-lane predictions: ${pred_data['dec_pred_min']:,.2f} to ${pred_data['dec_pred_max']:,.2f}."
     )
     doc.add_picture("scorer_results/candidate_december.png", width=Inches(6.3))
     doc.save(str(out_path))
