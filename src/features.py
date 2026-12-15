@@ -37,6 +37,9 @@ class ReferenceStats:
 
     weight_median: float
     market_index_median: float
+    equipment_mode: str
+    center_lat: float
+    center_lon: float
     dow_market_index: dict[int, float]
     city_coords: dict[str, tuple[float, float]]
     daily_market_index: dict[str, float]
@@ -54,22 +57,61 @@ def _haversine_miles(
     return 2.0 * EARTH_RADIUS_MILES * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
-def clean_loads(df: pd.DataFrame) -> pd.DataFrame:
+def _assert_no_inf(df: pd.DataFrame, columns: list[str]) -> None:
+    for col in columns:
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+            if np.isinf(vals).any():
+                raise ValueError(f"Non-finite (infinite) values encountered in column '{col}'.")
+
+
+def clean_loads(
+    df: pd.DataFrame, allow_unknown_equipment: bool = False
+) -> pd.DataFrame:
     """Clean load records without target leakage:
-    - Validate positive distances and known equipment categories.
+    - Validate finite positive distances and reject infinite numeric values.
+    - Handle missing equipment (marked for mode imputation) and reject
+      unexpected equipment categories unless allow_unknown_equipment=True.
     - Normalize sign-flipped negative weights with an explicit indicator.
     - Preserve raw market_index missingness so imputation uses training-safe
-      same-day batch medians or ReferenceStats fallbacks.
+      same-day peer medians (>= 2 peers) or ReferenceStats fallbacks.
     - Exclude quote_signal downstream due to regime inversion/noise collapse.
     """
     out = df.copy()
-    if (out["distance"] <= 0).any() or out["distance"].isna().any():
+    _assert_no_inf(
+        out,
+        [
+            "distance",
+            "weight",
+            "market_index",
+            "pickup_lat",
+            "pickup_lon",
+            "delivery_lat",
+            "delivery_lon",
+            "posted_rate",
+        ],
+    )
+
+    dist_vals = pd.to_numeric(out["distance"], errors="coerce")
+    if dist_vals.isna().any() or not np.isfinite(dist_vals).all() or (dist_vals <= 0).any():
         raise ValueError("All rows must have finite positive distance.")
-    unknown_equip = set(out["equipment"].dropna().astype(str)) - set(EQUIPMENT_MAP)
-    if unknown_equip or out["equipment"].isna().any():
+    out["distance"] = dist_vals.astype(float)
+
+    equip_str = out["equipment"].where(out["equipment"].notna(), other=np.nan)
+    non_null_equip = set(equip_str.dropna().astype(str))
+    unknown_equip = non_null_equip - set(EQUIPMENT_MAP)
+    if unknown_equip and not allow_unknown_equipment:
         raise ValueError(f"Unsupported equipment values found: {sorted(unknown_equip)}")
 
-    out["date_dt"] = pd.to_datetime(out["date"])
+    out["equipment_missing"] = equip_str.isna().astype(float)
+    out["equipment_unknown"] = (
+        equip_str.notna() & ~equip_str.astype(str).isin(EQUIPMENT_MAP)
+    ).astype(float)
+    out["equipment_clean"] = equip_str.where(
+        equip_str.isna() | equip_str.astype(str).isin(EQUIPMENT_MAP), other=np.nan
+    )
+
+    out["date_dt"] = pd.to_datetime(out["date"], errors="coerce")
     if out["date_dt"].isna().any():
         raise ValueError("Invalid date values encountered in clean_loads.")
 
@@ -78,8 +120,6 @@ def clean_loads(df: pd.DataFrame) -> pd.DataFrame:
     out["weight_missing"] = out["weight"].isna().astype(float)
 
     if "market_index" in out.columns:
-        # Only use same-day median within batch when >= 2 non-null peers exist on that date;
-        # single-row or isolated NaNs fall back cleanly to ReferenceStats in build_feature_matrix.
         day_counts = out.groupby("date_dt")["market_index"].transform("count")
         day_mi = out.groupby("date_dt")["market_index"].transform("median")
         peer_mi = day_mi.where(day_counts >= 2, np.nan)
@@ -95,11 +135,14 @@ def clean_loads(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def fit_reference_stats(train_df: pd.DataFrame) -> ReferenceStats:
-    """Compute imputation medians, DOW market profiles, city coordinates, and
-    daily market index lookup strictly from training data (zero validation leakage).
+    """Compute imputation medians, equipment mode, DOW market profiles,
+    city coordinates, and daily market index lookup strictly from training data.
     """
     weight_median = float(train_df["abs_weight"].median())
     market_index_median = float(train_df["market_index_clean"].median())
+    equip_col = train_df["equipment_clean"] if "equipment_clean" in train_df.columns else train_df["equipment"]
+    mode_series = equip_col.dropna().mode()
+    equipment_mode = str(mode_series.iloc[0]) if len(mode_series) > 0 else "Dry Van"
 
     dow_series = (
         train_df.groupby(train_df["date_dt"].dt.dayofweek)["market_index_clean"]
@@ -121,10 +164,21 @@ def fit_reference_stats(train_df: pd.DataFrame) -> ReferenceStats:
                 columns={"delivery": "city", "delivery_lat": "lat", "delivery_lon": "lon"}
             )
         )
-    coords_df = pd.concat(city_frames, ignore_index=True).drop_duplicates("city")
-    city_coords = {
-        row.city: (float(row.lat), float(row.lon)) for row in coords_df.itertuples()
-    }
+    if city_frames:
+        coords_df = (
+            pd.concat(city_frames, ignore_index=True)
+            .dropna(subset=["city", "lat", "lon"])
+            .drop_duplicates("city")
+        )
+        city_coords = {
+            row.city: (float(row.lat), float(row.lon)) for row in coords_df.itertuples()
+        }
+        center_lat = float(coords_df["lat"].mean()) if len(coords_df) else US_CENTER_LAT
+        center_lon = float(coords_df["lon"].mean()) if len(coords_df) else US_CENTER_LON
+    else:
+        city_coords = {}
+        center_lat = US_CENTER_LAT
+        center_lon = US_CENTER_LON
 
     daily_mi: dict[str, float] = {}
     if "market_index_clean" in train_df.columns:
@@ -140,6 +194,9 @@ def fit_reference_stats(train_df: pd.DataFrame) -> ReferenceStats:
     return ReferenceStats(
         weight_median=weight_median,
         market_index_median=market_index_median,
+        equipment_mode=equipment_mode,
+        center_lat=center_lat,
+        center_lon=center_lon,
         dow_market_index=dow_market_index,
         city_coords=city_coords,
         daily_market_index=daily_mi,
@@ -151,17 +208,43 @@ def enrich_missing_columns(
     stats: ReferenceStats,
     daily_market_index_override: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Fill city coordinates from training ReferenceStats and impute missing
-    market_index using optional inference-date lookup, training daily lookup,
-    day-of-week profile, and training median fallback.
+    """Fill missing city coordinates (falling back safely to training centroid for
+    unknown cities), missing equipment (mode fallback), and missing market_index.
     """
     out = df.copy()
-    if "pickup_lat" not in out.columns:
-        out["pickup_lat"] = out["pickup"].map(lambda c: stats.city_coords[c][0])
-        out["pickup_lon"] = out["pickup"].map(lambda c: stats.city_coords[c][1])
-    if "delivery_lat" not in out.columns:
-        out["delivery_lat"] = out["delivery"].map(lambda c: stats.city_coords[c][0])
-        out["delivery_lon"] = out["delivery"].map(lambda c: stats.city_coords[c][1])
+
+    # Coordinate safeguard: handles both absent coordinate columns and partial NaNs
+    for side in ("pickup", "delivery"):
+        lat_col, lon_col = f"{side}_lat", f"{side}_lon"
+        if lat_col not in out.columns:
+            out[lat_col] = np.nan
+        if lon_col not in out.columns:
+            out[lon_col] = np.nan
+
+    coords_missing = (
+        out["pickup_lat"].isna()
+        | out["pickup_lon"].isna()
+        | out["delivery_lat"].isna()
+        | out["delivery_lon"].isna()
+    ).astype(float)
+
+    for side in ("pickup", "delivery"):
+        lat_col, lon_col = f"{side}_lat", f"{side}_lon"
+        if out[lat_col].isna().any() or out[lon_col].isna().any():
+            mapped_lat = out[side].map(
+                lambda c: stats.city_coords.get(c, (stats.center_lat, stats.center_lon))[0]
+            )
+            mapped_lon = out[side].map(
+                lambda c: stats.city_coords.get(c, (stats.center_lat, stats.center_lon))[1]
+            )
+            out[lat_col] = out[lat_col].fillna(mapped_lat)
+            out[lon_col] = out[lon_col].fillna(mapped_lon)
+    out["coords_missing"] = coords_missing
+
+    if "equipment_clean" in out.columns:
+        out["equipment_clean"] = out["equipment_clean"].fillna(stats.equipment_mode)
+    else:
+        out["equipment_clean"] = out["equipment"].fillna(stats.equipment_mode)
 
     if out["market_index_clean"].isna().any():
         date_keys = out["date_dt"].dt.strftime("%Y-%m-%d")
@@ -183,11 +266,7 @@ def enrich_missing_columns(
 def filter_training_inliers(
     train_df: pd.DataFrame, min_rpm: float = 1.3, max_rpm: float = 3.7
 ) -> pd.DataFrame:
-    """Exclude synthetic target corruption outliers (~1.41% of rows) during training.
-    Audited against clean-month quote_signal ground truth: all genuine loads
-    lie within [1.576, 3.572] $/mi, while corrupted spikes span [0.334, 1.253]
-    and [4.058, 14.125] $/mi.
-    """
+    """Exclude synthetic target corruption outliers (~1.41% of rows) during training."""
     mask = (train_df["rpm"] >= min_rpm) & (train_df["rpm"] <= max_rpm)
     return train_df.loc[mask].copy()
 
@@ -247,8 +326,9 @@ def build_feature_matrix(
 
     dlat_diff = dlat_c - plat
     dlon_diff = dlon_c - plon
+    equip_clean = d["equipment_clean"]
 
-    return pd.DataFrame(
+    X = pd.DataFrame(
         {
             "distance": dist,
             "log_dist": np.log(dist),
@@ -264,9 +344,11 @@ def build_feature_matrix(
             "market_index": mi,
             "log_mi": np.log(np.maximum(mi, 0.1)),
             "mi_missing": d["market_index_missing"].to_numpy(dtype=float),
-            "equip_code": d["equipment"].map(EQUIPMENT_MAP).astype(int),
-            "is_reefer": (d["equipment"] == "Reefer").astype(float).to_numpy(),
-            "is_flatbed": (d["equipment"] == "Flatbed").astype(float).to_numpy(),
+            "equip_code": equip_clean.map(EQUIPMENT_MAP).astype(int),
+            "is_reefer": (equip_clean == "Reefer").astype(float).to_numpy(),
+            "is_flatbed": (equip_clean == "Flatbed").astype(float).to_numpy(),
+            "equipment_missing": d["equipment_missing"].to_numpy(dtype=float),
+            "coords_missing": d["coords_missing"].to_numpy(dtype=float),
             "pickup_lat": plat,
             "pickup_lon": plon,
             "delivery_lat": dlat_c,
@@ -301,3 +383,6 @@ def build_feature_matrix(
         },
         index=d.index,
     )
+    if not np.isfinite(X.to_numpy(dtype=float)).all():
+        raise ValueError("Feature matrix contains NaN or infinite values.")
+    return X

@@ -94,7 +94,17 @@ def main() -> None:
     )
     X_dec_train_only_mi = build_feature_matrix(dec_clean, stats)
 
-    cfg = _load_tuned_config(Path("artifacts/evaluation_metrics.json"))
+    metrics_path = Path("artifacts/evaluation_metrics.json")
+    cfg = _load_tuned_config(metrics_path)
+    conformal_q90 = None
+    if metrics_path.is_file():
+        with open(metrics_path, encoding="utf-8") as f:
+            _metrics_json = json.load(f)
+        conformal_q90 = (
+            _metrics_json.get("temporal_cv", {})
+            .get("conformal_uncertainty_90pct", {})
+            .get("calibrated_relative_halfwidth_q90")
+        )
     print(
         f"Training final HybridFreightRateModel on {len(train_inl):,} clean inliers "
         f"(filtered {len(train_clean) - len(train_inl):,} target outliers) with weights={tuple(round(w, 4) for w in cfg['weights'])}...",
@@ -119,6 +129,9 @@ def main() -> None:
     out_val.to_csv("validation_predictions.csv", index=False)
     out_dec.to_csv("data/december_chart_inputs.csv", index=False)
 
+    obs_mi_series = X_dec["market_index"].to_numpy(dtype=float)
+    dow_mi_series = X_dec_train_only_mi["market_index"].to_numpy(dtype=float)
+
     summary = {
         "n_train_total": int(len(train_raw)),
         "n_train_inliers": int(len(train_inl)),
@@ -129,6 +142,7 @@ def main() -> None:
             "cat": float(cfg["weights"][2]),
         },
         "ridge_alpha": float(cfg["ridge_alpha"]),
+        "conformal_q90_relative_halfwidth": float(conformal_q90) if conformal_q90 is not None else None,
         "val_pred_min": float(out_val["predicted_rate"].min()),
         "val_pred_median": float(out_val["predicted_rate"].median()),
         "val_pred_mean": float(out_val["predicted_rate"].mean()),
@@ -138,6 +152,34 @@ def main() -> None:
         "dec_pred_mean": float(out_dec["predicted_rate"].mean()),
         "dec_pred_max": float(out_dec["predicted_rate"].max()),
         "dec_train_only_dow_mi_mean": float(np.mean(dec_preds_dow_only)),
+        "december_market_index_comparison": {
+            "inference_field_policy": (
+                "validation.csv supplies unlabeled load attributes including observed daily market_index "
+                "(no targets). december_chart_inputs.csv supplies pickup, delivery, distance, equipment, weight, date; "
+                "primary December chart uses unlabeled December daily median market_index from validation.csv, "
+                "compared below against strictly training-only DOW market_index fallback."
+            ),
+            "observed_val_mi": {
+                "mi_min": float(np.min(obs_mi_series)),
+                "mi_mean": float(np.mean(obs_mi_series)),
+                "mi_max": float(np.max(obs_mi_series)),
+                "pred_min": float(np.min(dec_preds)),
+                "pred_median": float(np.median(dec_preds)),
+                "pred_mean": float(np.mean(dec_preds)),
+                "pred_max": float(np.max(dec_preds)),
+            },
+            "train_only_dow_mi": {
+                "mi_min": float(np.min(dow_mi_series)),
+                "mi_mean": float(np.mean(dow_mi_series)),
+                "mi_max": float(np.max(dow_mi_series)),
+                "pred_min": float(np.min(dec_preds_dow_only)),
+                "pred_median": float(np.median(dec_preds_dow_only)),
+                "pred_mean": float(np.mean(dec_preds_dow_only)),
+                "pred_max": float(np.max(dec_preds_dow_only)),
+            },
+            "mean_abs_daily_rate_diff": float(np.mean(np.abs(dec_preds - dec_preds_dow_only))),
+            "max_abs_daily_rate_diff": float(np.max(np.abs(dec_preds - dec_preds_dow_only))),
+        },
     }
     Path("artifacts").mkdir(parents=True, exist_ok=True)
     with open("artifacts/prediction_summary.json", "w", encoding="utf-8") as f:

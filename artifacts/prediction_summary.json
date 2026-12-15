@@ -3,18 +3,42 @@
   "n_train_inliers": 47323,
   "n_val_predictions": 12000,
   "weights": {
-    "lgb": 0.17732979132316493,
-    "xgb": 0.3736729185420292,
-    "cat": 0.4489972901348058
+    "lgb": 0.2597224383674878,
+    "xgb": 0.24873829532839697,
+    "cat": 0.4915392663041152
   },
   "ridge_alpha": 25.0,
-  "val_pred_min": 196.4,
-  "val_pred_median": 2070.1949999999997,
-  "val_pred_mean": 2390.627253333333,
-  "val_pred_max": 7075.47,
-  "dec_pred_min": 831.72,
-  "dec_pred_median": 851.01,
-  "dec_pred_mean": 852.3241935483869,
-  "dec_pred_max": 879.21,
-  "dec_train_only_dow_mi_mean": 864.6470967741935
+  "conformal_q90_relative_halfwidth": 0.03286882997156224,
+  "val_pred_min": 196.3,
+  "val_pred_median": 2070.4049999999997,
+  "val_pred_mean": 2390.5189875,
+  "val_pred_max": 7084.24,
+  "dec_pred_min": 831.34,
+  "dec_pred_median": 850.76,
+  "dec_pred_mean": 851.7009677419356,
+  "dec_pred_max": 878.71,
+  "dec_train_only_dow_mi_mean": 864.101935483871,
+  "december_market_index_comparison": {
+    "inference_field_policy": "validation.csv supplies unlabeled load attributes including observed daily market_index (no targets). december_chart_inputs.csv supplies pickup, delivery, distance, equipment, weight, date; primary December chart uses unlabeled December daily median market_index from validation.csv, compared below against strictly training-only DOW market_index fallback.",
+    "observed_val_mi": {
+      "mi_min": 0.82947,
+      "mi_mean": 0.9346051612903225,
+      "mi_max": 1.045485,
+      "pred_min": 831.34,
+      "pred_median": 850.76,
+      "pred_mean": 851.7009677419356,
+      "pred_max": 878.71
+    },
+    "train_only_dow_mi": {
+      "mi_min": 0.94382,
+      "mi_mean": 1.038758870967742,
+      "mi_max": 1.1352,
+      "pred_min": 846.14,
+      "pred_median": 863.99,
+      "pred_mean": 864.101935483871,
+      "pred_max": 889.12
+    },
+    "mean_abs_daily_rate_diff": 12.400967741935467,
+    "max_abs_daily_rate_diff": 15.120000000000005
+  }
 }
